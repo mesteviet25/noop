@@ -1,0 +1,114 @@
+name: iOS Release Build (mesteviet25)
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build & attach IPA to (e.g. v12.1.0)"
+        required: false
+        default: "v12.1.0"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ios-only-release
+  cancel-in-progress: true
+
+jobs:
+  ios:
+    runs-on: macos-26
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    outputs:
+      ver: ${{ steps.meta.outputs.ver }}
+      tag: ${{ steps.meta.outputs.tag }}
+      buildVersion: ${{ steps.meta.outputs.buildVersion }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+      - id: meta
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag }}"
+          VER="${TAG#v}"
+          BUILD=$(grep -m1 'CURRENT_PROJECT_VERSION:' project.yml | sed -E 's/.*"([0-9]+)".*/\1/')
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "ver=$VER" >> "$GITHUB_OUTPUT"
+          echo "buildVersion=$BUILD" >> "$GITHUB_OUTPUT"
+      - name: Install XcodeGen
+        run: brew install xcodegen
+      - name: Generate Xcode project
+        run: xcodegen generate
+      - name: Build NOOPiOS for device (unsigned, Release)
+        run: >-
+          xcodebuild -scheme NOOPiOS -configuration Release -destination 'generic/platform=iOS'
+          -derivedDataPath build/dd
+          CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
+          build
+      - name: Package sideload .ipa + attach to release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.meta.outputs.ver }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          APP=$(find build/dd/Build/Products/Release-iphoneos -maxdepth 1 -name '*.app' -type d | head -1)
+          test -n "$APP" || { echo ".app (iphoneos) not found"; exit 1; }
+          rm -rf "$APP/Watch"
+          test -d "$APP/PlugIns/NOOPWidgets.appex" || { echo "NOOPWidgets.appex missing"; exit 1; }
+          Tools/prepare-ios-sideload-app.sh "$APP"
+          rm -rf Payload && mkdir Payload && cp -R "$APP" Payload/
+          IPA="NOOP-ios-unsigned-v${VER}.ipa"
+          zip -qr "$IPA" Payload
+          if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --title "NOOP ${VER}" --notes "Self-built NOOP iOS ${VER} from source."
+          fi
+          gh release upload "$TAG" "$IPA" --repo "$GITHUB_REPOSITORY" --clobber
+
+  altstore:
+    needs: ios
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09
+        with:
+          ref: main
+      - name: Update altstore-source.json
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ needs.ios.outputs.ver }}
+          TAG: ${{ needs.ios.outputs.tag }}
+          BUILD: ${{ needs.ios.outputs.buildVersion }}
+        run: |
+          set -euo pipefail
+          IPA="NOOP-ios-unsigned-v${VER}.ipa"
+          SIZE=$(gh release view "$TAG" --repo "$GITHUB_REPOSITORY" --json assets \
+            --jq '.assets[] | select(.name=="'"$IPA"'") | .size')
+          DATE=$(date -u +%Y-%m-%d)
+          URL="https://github.com/${GITHUB_REPOSITORY}/releases/download/${TAG}/${IPA}"
+          DESC="NOOP ${VER} (self-built from mesteviet25/noop)."
+          tmp=$(mktemp)
+          jq \
+            --arg v "$VER" --arg b "$BUILD" --arg d "$DATE" --arg desc "$DESC" \
+            --arg url "$URL" --argjson size "$SIZE" \
+            '
+            .apps[0].versions = [{
+                version: $v, buildVersion: $b, date: $d,
+                localizedDescription: $desc, downloadURL: $url, size: $size, minOSVersion: "17.0"
+              }]
+            | .apps[0].version            = $v
+            | .apps[0].buildVersion       = $b
+            | .apps[0].versionDate        = $d
+            | .apps[0].versionDescription = $desc
+            | .apps[0].downloadURL        = $url
+            | .apps[0].size               = $size
+            ' altstore-source.json > "$tmp" && mv "$tmp" altstore-source.json
+          git config user.name 'mesteviet25'
+          git config user.email 'mesteviet25@users.noreply.github.com'
+          git add altstore-source.json
+          if ! git diff --cached --quiet; then
+            git commit -m "Release ${VER}: update SideStore source for self-built iOS IPA"
+            git push origin HEAD:main
+          fi
